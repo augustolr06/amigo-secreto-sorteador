@@ -26,7 +26,7 @@
   [hidden] { display: none !important; }
 
   /* ---------- Tela de revelação (o que a família vê) ---------- */
-  #revelar, #erro {
+  #revelar, #erro, #inicio, #cadeado {
     min-height: 100%;
     display: flex;
     align-items: center;
@@ -56,6 +56,13 @@
     overflow-wrap: anywhere;
   }
   .segredo { font-size: 22px; margin: 0; color: var(--cinza); }
+  .cad-texto { font-size: 16px; color: var(--cinza); margin: 0 0 18px; }
+  #cadeado input {
+    width: 100%; font: inherit; font-size: 18px; padding: 12px 14px; margin-bottom: 10px;
+    border: 1px solid #d8c9bd; border-radius: 10px; background: #fff; text-align: center;
+  }
+  #cadeado .principal { width: 100%; justify-content: center; margin-top: 6px; }
+  #cadeado .erro-msg { margin: 6px 0; text-align: left; }
 
   /* ---------- Tela do organizador ---------- */
   #organizar {
@@ -158,10 +165,35 @@
   </div>
 </main>
 
-<!-- Tela do organizador (só aparece sem # no endereço) -->
+<!-- Endereço sem nada depois do # (ex.: alguém apagou o fim do link) -->
+<main id="inicio" hidden>
+  <div class="cartao">
+    <div class="emoji">🎁</div>
+    <p class="tirou">Amigo Secreto</p>
+    <p class="segredo">Para ver quem você tirou, abra o link que você recebeu no WhatsApp.</p>
+  </div>
+</main>
+
+<!-- Senha do organizador -->
+<main id="cadeado" hidden>
+  <div class="cartao">
+    <div class="emoji">🔒</div>
+    <p class="tirou" id="cadTitulo"></p>
+    <p class="cad-texto" id="cadTexto"></p>
+    <form id="formCadeado">
+      <input type="password" id="senha1" autocomplete="current-password" placeholder="Senha">
+      <div id="senha2Bloco"><input type="password" id="senha2" autocomplete="new-password" placeholder="Repita a senha"></div>
+      <div id="cadErro" class="erro-msg" hidden></div>
+      <button class="principal" type="submit">Entrar</button>
+    </form>
+    <button class="perigo" id="btnEsqueci" type="button">Esqueci a senha</button>
+  </div>
+</main>
+
+<!-- Tela do organizador (só em .../#organizar, depois da senha) -->
 <main id="organizar" hidden>
   <h1>🎄 Sorteio do Amigo Secreto</h1>
-  <p class="sub">Área do organizador. A família nunca vê esta tela.</p>
+  <p class="sub">Área do organizador. Endereço desta tela: <b id="endOrg"></b> (salve nos favoritos).</p>
 
   <div class="aviso" id="avisoArquivo" hidden>
     ⚠️ <b>Esta página ainda não está publicada</b> (está aberta numa pré-visualização ou direto do arquivo).
@@ -255,15 +287,22 @@
     }
   }
 
-  if (location.hash.length > 1) {
-    mostrarRevelacao();
-    window.addEventListener('hashchange', () => location.reload());
+  // ---------- Rotas ----------
+  //   .../            -> tela neutra (não mostra nada de ninguém)
+  //   .../#<código>   -> cartão com o nome sorteado
+  //   .../#organizar  -> área do organizador, protegida por senha
+  const rota = location.hash.slice(1);
+  window.addEventListener('hashchange', () => location.reload());
+  if (rota !== 'organizar') {
+    document.getElementById('organizar').hidden = true;
+    if (rota) mostrarRevelacao();
+    else document.getElementById('inicio').hidden = false;
     return;
   }
 
   // ---------- Modo organizador ----------
   const $ = id => document.getElementById(id);
-  $('organizar').hidden = false;
+  $('endOrg').textContent = location.origin + location.pathname + '#organizar';
   // Só gera links quando a página tem um endereço de verdade (http/https)
   const publicada = /^https?:$/.test(location.protocol) && location.origin && location.origin !== 'null';
   if (!publicada) {
@@ -570,6 +609,66 @@
   });
 
   renderizar();
+
+  // ---------- Senha do organizador ----------
+  const SENHA = 'amigo-secreto-senha';
+  const hex = buf => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+  async function hashSenha(senha, sal) {
+    return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sal + ':' + senha)));
+  }
+  function lerSenha() {
+    try { return JSON.parse(localStorage.getItem(SENHA)); } catch { return null; }
+  }
+  function liberar() {
+    $('cadeado').hidden = true;
+    $('organizar').hidden = false;
+  }
+  function erroCad(msg) {
+    $('cadErro').textContent = msg;
+    $('cadErro').hidden = false;
+  }
+
+  function montarCadeado() {
+    // Em prévia/arquivo não há crypto.subtle; ali o sorteio já fica bloqueado de qualquer jeito
+    if (!(window.crypto && crypto.subtle)) { liberar(); return; }
+    const salva = lerSenha();
+    const criando = !(salva && salva.sal && salva.hash);
+    $('cadeado').hidden = false;
+    $('cadTitulo').textContent = criando ? 'Crie uma senha de organizador' : 'Área do organizador';
+    $('cadTexto').textContent = criando
+      ? 'Ela protege o sorteio salvo neste aparelho. Guarde bem: sem ela, só dá para apagar tudo e começar de novo.'
+      : 'Digite a sua senha.';
+    $('senha2Bloco').hidden = !criando;
+    $('btnEsqueci').hidden = criando;
+    $('senha1').autocomplete = criando ? 'new-password' : 'current-password';
+    $('senha1').focus();
+
+    $('formCadeado').addEventListener('submit', async ev => {
+      ev.preventDefault();
+      $('cadErro').hidden = true;
+      const s1 = $('senha1').value;
+      if (criando) {
+        if (s1.length < 4) return erroCad('Use pelo menos 4 caracteres.');
+        if (s1 !== $('senha2').value) return erroCad('As duas senhas não são iguais.');
+        const sal = b64url(crypto.getRandomValues(new Uint8Array(16)));
+        try { localStorage.setItem(SENHA, JSON.stringify({ sal, hash: await hashSenha(s1, sal) })); } catch {}
+        liberar();
+      } else if (await hashSenha(s1, salva.sal) === salva.hash) {
+        liberar();
+      } else {
+        $('senha1').value = '';
+        erroCad('Senha errada.');
+      }
+    });
+
+    $('btnEsqueci').addEventListener('click', () => {
+      if (!pedirConfirmacao($('btnEsqueci'), '⚠️ Toque de novo: apaga a senha E o sorteio salvo')) return;
+      try { localStorage.removeItem(SENHA); localStorage.removeItem(ARMAZ); } catch {}
+      location.reload();
+    });
+  }
+
+  montarCadeado();
 })();
 </script>
 </body>
