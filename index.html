@@ -225,8 +225,18 @@
     <p class="sub">Mande cada link <b>só para a própria pessoa</b>, na conversa individual. Não abra o link dos outros, senão você descobre quem eles tiraram.</p>
     <div id="lista"></div>
     <div class="acoes-gerais">
+      <button class="secundario" id="btnLevar">📲 Levar para o celular</button>
       <button class="secundario" id="btnBackup">💾 Baixar backup dos links</button>
       <button class="perigo" id="btnApagar">Apagar sorteio</button>
+    </div>
+    <div class="aviso" id="painelLevar" hidden>
+      <b>Link de transferência pronto.</b> Mande para você mesmo no WhatsApp (escolha a conversa com você).
+      No celular, abra o link no navegador (Chrome ou Safari) e digite <b>a mesma senha</b> daqui.
+      Sem a senha, ninguém consegue abrir esse link.
+      <div class="acoes-gerais">
+        <a class="botao whats" id="levarWhats" target="_blank" rel="noopener">💬 Mandar para mim</a>
+        <button class="secundario" id="levarCopiar">📋 Copiar link</button>
+      </div>
     </div>
   </section>
 </main>
@@ -291,9 +301,11 @@
   //   .../            -> tela neutra (não mostra nada de ninguém)
   //   .../#<código>   -> cartão com o nome sorteado
   //   .../#organizar  -> área do organizador, protegida por senha
+  //   .../#organizar:<pacote> -> recebe no celular um sorteio feito em outro aparelho
   const rota = location.hash.slice(1);
   window.addEventListener('hashchange', () => location.reload());
-  if (rota !== 'organizar') {
+  const pacoteRecebido = rota.startsWith('organizar:') ? rota.slice('organizar:'.length) : null;
+  if (rota !== 'organizar' && !pacoteRecebido) {
     document.getElementById('organizar').hidden = true;
     if (rota) mostrarRevelacao();
     else document.getElementById('inicio').hidden = false;
@@ -585,6 +597,7 @@
     estado.restricoes = $('restricoes').value;
     estado.mensagem = $('mensagem').value;
     salvar(estado);
+    $('painelLevar').hidden = true;
     renderizar();
     $('resultado').scrollIntoView({ behavior: 'smooth' });
     toast('Sorteio feito 🎉');
@@ -604,11 +617,96 @@
     if (!pedirConfirmacao($('btnApagar'), '⚠️ Toque de novo para apagar')) return;
     delete estado.sorteio;
     salvar(estado);
+    $('painelLevar').hidden = true;
     renderizar();
     toast('Sorteio apagado');
   });
 
   renderizar();
+
+  // ---------- Levar para o celular (sorteio criptografado com a senha) ----------
+  let senhaAtual = null; // só em memória, enquanto a página está aberta
+
+  async function chaveDe(senha, sal) {
+    const bruta = await crypto.subtle.importKey('raw', new TextEncoder().encode(senha), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: sal, iterations: 200000, hash: 'SHA-256' },
+      bruta, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function passarPor(bytes, transformacao) {
+    const fluxo = new Blob([bytes]).stream().pipeThrough(transformacao);
+    return new Uint8Array(await new Response(fluxo).arrayBuffer());
+  }
+  async function empacotar(obj, senha) {
+    let dados = new TextEncoder().encode(JSON.stringify(obj));
+    let versao = 1;
+    if (window.CompressionStream) {
+      try {
+        const z = await passarPor(dados, new CompressionStream('deflate-raw'));
+        if (z.length < dados.length) { dados = z; versao = 2; }
+      } catch {}
+    }
+    const sal = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cifra = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await chaveDe(senha, sal), dados));
+    const saida = new Uint8Array(1 + 16 + 12 + cifra.length);
+    saida[0] = versao; saida.set(sal, 1); saida.set(iv, 17); saida.set(cifra, 29);
+    return b64url(saida);
+  }
+  async function desempacotar(texto, senha) {
+    const b = deB64url(texto);
+    const versao = b[0], sal = b.slice(1, 17), iv = b.slice(17, 29), cifra = b.slice(29);
+    // Senha errada -> decrypt lança erro
+    let dados = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, await chaveDe(senha, sal), cifra));
+    if (versao === 2) dados = await passarPor(dados, new DecompressionStream('deflate-raw'));
+    return JSON.parse(new TextDecoder().decode(dados));
+  }
+
+  $('btnLevar').addEventListener('click', async () => {
+    if (!senhaAtual) return toast('Abra a área do organizador com a senha primeiro');
+    const botao = $('btnLevar');
+    const textoOriginal = botao.textContent;
+    botao.disabled = true;
+    botao.textContent = '⏳ Preparando…';
+    try {
+      const pacote = await empacotar({
+        v: 1,
+        itens: estado.sorteio.map(it => [it.nome, it.tel || '', it.link.split('#')[1], it.enviado ? 1 : 0]),
+        mensagem: estado.mensagem || '',
+        participantes: estado.participantes || '',
+        restricoes: estado.restricoes || '',
+      }, senhaAtual);
+      const link = `${base()}#organizar:${pacote}`;
+      $('levarWhats').href = `https://wa.me/?text=${encodeURIComponent('🔒 Sorteio do amigo secreto (só para mim):\n' + link)}`;
+      $('levarCopiar').onclick = () => copiar(link);
+      $('painelLevar').hidden = false;
+      $('painelLevar').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (e) {
+      toast('Não consegui preparar o link');
+    } finally {
+      botao.disabled = false;
+      botao.textContent = textoOriginal;
+    }
+  });
+
+  async function receberPacote(senha) {
+    const dados = await desempacotar(pacoteRecebido, senha);
+    estado = {
+      participantes: dados.participantes || '',
+      restricoes: dados.restricoes || '',
+      mensagem: dados.mensagem || MSG_PADRAO,
+      sorteio: dados.itens.map(([nome, tel, codigo, enviado]) => ({
+        nome, tel, link: `${base()}#${codigo}`, enviado: !!enviado,
+      })),
+    };
+    salvar(estado);
+    $('participantes').value = estado.participantes;
+    $('restricoes').value = estado.restricoes;
+    $('mensagem').value = estado.mensagem;
+    // Tira o pacote do endereço (sem recarregar a página)
+    history.replaceState(null, '', base() + '#organizar');
+    renderizar();
+  }
 
   // ---------- Senha do organizador ----------
   const SENHA = 'amigo-secreto-senha';
@@ -632,14 +730,17 @@
     // Em prévia/arquivo não há crypto.subtle; ali o sorteio já fica bloqueado de qualquer jeito
     if (!(window.crypto && crypto.subtle)) { liberar(); return; }
     const salva = lerSenha();
-    const criando = !(salva && salva.sal && salva.hash);
+    const criando = !(salva && salva.sal && salva.hash) && !pacoteRecebido;
     $('cadeado').hidden = false;
-    $('cadTitulo').textContent = criando ? 'Crie uma senha de organizador' : 'Área do organizador';
-    $('cadTexto').textContent = criando
-      ? 'Ela protege o sorteio salvo neste aparelho. Guarde bem: sem ela, só dá para apagar tudo e começar de novo.'
-      : 'Digite a sua senha.';
+    $('cadTitulo').textContent = pacoteRecebido ? 'Receber sorteio'
+      : criando ? 'Crie uma senha de organizador' : 'Área do organizador';
+    $('cadTexto').textContent = pacoteRecebido
+      ? 'Digite a senha que você usou no outro aparelho. Ela passa a valer aqui também.'
+      : criando
+        ? 'Ela protege o sorteio salvo neste aparelho. Guarde bem: sem ela, só dá para apagar tudo e começar de novo.'
+        : 'Digite a sua senha.';
     $('senha2Bloco').hidden = !criando;
-    $('btnEsqueci').hidden = criando;
+    $('btnEsqueci').hidden = criando || !!pacoteRecebido;
     $('senha1').autocomplete = criando ? 'new-password' : 'current-password';
     $('senha1').focus();
 
@@ -647,13 +748,32 @@
       ev.preventDefault();
       $('cadErro').hidden = true;
       const s1 = $('senha1').value;
+      if (pacoteRecebido) {
+        const botao = $('formCadeado').querySelector('button');
+        botao.disabled = true;
+        try {
+          await receberPacote(s1);
+        } catch {
+          botao.disabled = false;
+          $('senha1').value = '';
+          return erroCad('Senha errada, ou o link veio cortado. Confira e tente de novo.');
+        }
+        const sal = b64url(crypto.getRandomValues(new Uint8Array(16)));
+        try { localStorage.setItem(SENHA, JSON.stringify({ sal, hash: await hashSenha(s1, sal) })); } catch {}
+        senhaAtual = s1;
+        liberar();
+        toast('Sorteio recebido ✅');
+        return;
+      }
       if (criando) {
         if (s1.length < 4) return erroCad('Use pelo menos 4 caracteres.');
         if (s1 !== $('senha2').value) return erroCad('As duas senhas não são iguais.');
         const sal = b64url(crypto.getRandomValues(new Uint8Array(16)));
         try { localStorage.setItem(SENHA, JSON.stringify({ sal, hash: await hashSenha(s1, sal) })); } catch {}
+        senhaAtual = s1;
         liberar();
       } else if (await hashSenha(s1, salva.sal) === salva.hash) {
+        senhaAtual = s1;
         liberar();
       } else {
         $('senha1').value = '';
